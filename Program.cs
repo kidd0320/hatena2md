@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -21,6 +22,8 @@ Directory.CreateDirectory(options.OutputDirectory);
 
 var parser = new HatenaExportParser();
 var posts = parser.Parse(File.ReadAllText(options.InputPath, Encoding.UTF8));
+var imageLocalizer = new ImageAssetLocalizer(options.OutputDirectory);
+posts = imageLocalizer.LocalizeAsync(posts).GetAwaiter().GetResult();
 var writer = new AstroMarkdownWriter(options.OutputDirectory);
 
 var writtenFiles = new List<string>();
@@ -32,6 +35,9 @@ foreach (var post in posts)
 
 Console.WriteLine($"Converted {writtenFiles.Count} posts.");
 Console.WriteLine($"Output directory: {options.OutputDirectory}");
+Console.WriteLine($"Image asset directory: {imageLocalizer.AssetDirectory}");
+Console.WriteLine($"Downloaded images: {imageLocalizer.DownloadedCount}");
+Console.WriteLine($"Reused images: {imageLocalizer.ReusedCount}");
 return 0;
 
 internal sealed record Options(string InputPath, string OutputDirectory, bool ShowHelp)
@@ -249,11 +255,10 @@ internal sealed class AstroMarkdownWriter
 
     public string Write(HatenaPost post)
     {
-        var yearDirectory = Path.Combine(_outputDirectory, post.PublishedAt.Year.ToString("0000", CultureInfo.InvariantCulture));
-        Directory.CreateDirectory(yearDirectory);
+        Directory.CreateDirectory(_outputDirectory);
 
         var fileName = BuildFileName(post);
-        var path = Path.Combine(yearDirectory, fileName);
+        var path = Path.Combine(_outputDirectory, fileName);
 
         var content = BuildFrontmatter(post) + "\n" + post.MarkdownBody.Trim() + "\n";
         File.WriteAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
@@ -311,6 +316,176 @@ internal sealed class AstroMarkdownWriter
 
     private static string Yaml(string value)
         => $"'{value.Replace("'", "''")}'";
+}
+
+internal sealed class ImageAssetLocalizer
+{
+    private static readonly Regex MarkdownImageRegex = new(@"!\[(?<alt>[^\]]*)\]\((?<url>https?://[^)\s]+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private readonly string _assetDirectory;
+    private readonly HttpClient _httpClient = new();
+    private readonly Dictionary<string, string> _urlToAssetPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _fileNameToUrl = new(StringComparer.OrdinalIgnoreCase);
+
+    public ImageAssetLocalizer(string outputDirectory)
+    {
+        _assetDirectory = Path.GetFullPath(Path.Combine(outputDirectory, "..", "..", "assets", "images"));
+        Directory.CreateDirectory(_assetDirectory);
+    }
+
+    public string AssetDirectory => _assetDirectory;
+
+    public int DownloadedCount { get; private set; }
+
+    public int ReusedCount { get; private set; }
+
+    public async Task<IReadOnlyList<HatenaPost>> LocalizeAsync(IReadOnlyList<HatenaPost> posts)
+    {
+        var localizedPosts = new List<HatenaPost>(posts.Count);
+        var postDirectory = Path.GetFullPath(Path.Combine(_assetDirectory, "..", "..", "content", "blog"));
+
+        foreach (var post in posts)
+        {
+            var markdownBody = await ReplaceMarkdownImageUrlsAsync(post.MarkdownBody, postDirectory);
+            var eyecatchImage = await LocalizeUrlIfNeededAsync(post.Image, postDirectory);
+
+            localizedPosts.Add(post with
+            {
+                Image = eyecatchImage,
+                MarkdownBody = markdownBody,
+            });
+        }
+
+        return localizedPosts;
+    }
+
+    private async Task<string> ReplaceMarkdownImageUrlsAsync(string markdown, string postDirectory)
+    {
+        var builder = new StringBuilder();
+        var lastIndex = 0;
+
+        foreach (Match match in MarkdownImageRegex.Matches(markdown))
+        {
+            builder.Append(markdown, lastIndex, match.Index - lastIndex);
+
+            var original = match.Value;
+            var imageUrl = match.Groups["url"].Value;
+            var localizedUrl = await LocalizeUrlIfNeededAsync(imageUrl, postDirectory);
+
+            if (!string.Equals(imageUrl, localizedUrl, StringComparison.Ordinal))
+            {
+                original = original.Replace(imageUrl, localizedUrl, StringComparison.Ordinal);
+            }
+
+            builder.Append(original);
+            lastIndex = match.Index + match.Length;
+        }
+
+        builder.Append(markdown, lastIndex, markdown.Length - lastIndex);
+        return builder.ToString();
+    }
+
+    private async Task<string> LocalizeUrlIfNeededAsync(string? value, string postDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return value ?? string.Empty;
+        }
+
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !IsHatenaImageUrl(uri))
+        {
+            return value;
+        }
+
+        var assetPath = await EnsureDownloadedAsync(uri);
+        var relativePath = Path.GetRelativePath(postDirectory, assetPath).Replace('\\', '/');
+        return relativePath;
+    }
+
+    private async Task<string> EnsureDownloadedAsync(Uri uri)
+    {
+        var url = uri.AbsoluteUri;
+
+        if (_urlToAssetPath.TryGetValue(url, out var cachedPath))
+        {
+            ReusedCount++;
+            return cachedPath;
+        }
+
+        var fileName = BuildAssetFileName(uri);
+        var assetPath = Path.Combine(_assetDirectory, fileName);
+
+        if (File.Exists(assetPath))
+        {
+            _urlToAssetPath[url] = assetPath;
+            ReusedCount++;
+            return assetPath;
+        }
+
+        using var response = await _httpClient.GetAsync(uri);
+        response.EnsureSuccessStatusCode();
+
+        await using var sourceStream = await response.Content.ReadAsStreamAsync();
+        await using var fileStream = File.Create(assetPath);
+        await sourceStream.CopyToAsync(fileStream);
+
+        _urlToAssetPath[url] = assetPath;
+        DownloadedCount++;
+        return assetPath;
+    }
+
+    private string BuildAssetFileName(Uri uri)
+    {
+        var rawName = Path.GetFileName(uri.LocalPath);
+        var safeName = SanitizeFileName(rawName);
+        if (string.IsNullOrWhiteSpace(safeName))
+        {
+            safeName = "image";
+        }
+
+        var extension = Path.GetExtension(safeName);
+        if (string.IsNullOrWhiteSpace(extension))
+        {
+            extension = ".img";
+            safeName += extension;
+        }
+
+        if (!_fileNameToUrl.TryGetValue(safeName, out var existingUrl) || existingUrl.Equals(uri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
+        {
+            _fileNameToUrl[safeName] = uri.AbsoluteUri;
+            return safeName;
+        }
+
+        var nameWithoutExtension = Path.GetFileNameWithoutExtension(safeName);
+        var hashSuffix = ComputeShortHash(uri.AbsoluteUri);
+        var uniqueName = $"{nameWithoutExtension}-{hashSuffix}{extension}";
+        _fileNameToUrl[uniqueName] = uri.AbsoluteUri;
+        return uniqueName;
+    }
+
+    private static bool IsHatenaImageUrl(Uri uri)
+    {
+        var host = uri.Host.ToLowerInvariant();
+        return host.Contains("hatena") || host.Contains("st-hatena");
+    }
+
+    private static string SanitizeFileName(string fileName)
+    {
+        var sanitized = WebUtility.UrlDecode(fileName);
+        foreach (var invalid in Path.GetInvalidFileNameChars())
+        {
+            sanitized = sanitized.Replace(invalid, '-');
+        }
+
+        sanitized = sanitized.Replace(' ', '-');
+        return sanitized;
+    }
+
+    private static string ComputeShortHash(string value)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+        return Convert.ToHexString(bytes[..4]).ToLowerInvariant();
+    }
 }
 
 internal static class MarkdownConverter
