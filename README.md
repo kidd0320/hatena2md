@@ -5,7 +5,7 @@
 ## 使い方
 
 ```powershell
-dotnet run --project .\HatenaToAstro.csproj -- --input .\hatena\kidd0320.hatenablog.com.export.txt --output .\output\posts
+dotnet run --project .\HatenaToAstro.csproj -- --input .\hatena\kidd0320.hatenablog.com.export.txt --output .\src\content\blog
 ```
 
 ## 変換内容
@@ -19,4 +19,8 @@ dotnet run --project .\HatenaToAstro.csproj -- --input .\hatena\kidd0320.hatenab
 
 ## 生成先
 
-既定の出力先は `.\output\posts` です。年ごとのサブディレクトリに Markdown が生成されます。
+既定の出力先は `.\src\content\blog` です。年ごとのサブディレクトリに Markdown が生成されます。
+
+## バッチ実行
+
+`convert-hatena-export.bat` をダブルクリックすると、`.\hatena\kidd0320.hatenablog.com.export.txt` から `.\src\content\blog` へ変換を実行できます。

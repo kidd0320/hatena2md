@@ -39,7 +39,7 @@ internal sealed record Options(string InputPath, string OutputDirectory, bool Sh
     public static Options Parse(string[] args)
     {
         var defaultInput = Path.Combine(Environment.CurrentDirectory, "hatena", "kidd0320.hatenablog.com.export.txt");
-        var defaultOutput = Path.Combine(Environment.CurrentDirectory, "output", "posts");
+        var defaultOutput = Path.Combine(Environment.CurrentDirectory, "output", "src", "content", "blog");
 
         var input = defaultInput;
         var output = defaultOutput;
